@@ -33,6 +33,25 @@ test('M3 Master chat keeps model content and user actions inside safe explicit U
   assert.doesNotMatch(component, /createTask\(|startResearch\(|requeueTask\(|delegateTask\(/);
 });
 
+test('M3 Master chat rejects a stream that ends without a completion marker', async () => {
+  const { masterChatApi } = await import('../web/src/master/api.ts');
+  const originalFetch = globalThis.fetch;
+  const events = [];
+  globalThis.fetch = async () => new Response(
+    'data: {"type":"token","token":"hello"}\n\n',
+    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+  );
+  try {
+    await assert.rejects(
+      masterChatApi.turn({ conversationId: 'test', content: 'hello', requestId: 'fixture', contextRefs: [], mode: 'plan' }, event => events.push(event), new AbortController().signal),
+      { message: 'Master turn stream ended without a completion marker' },
+    );
+    assert.deepEqual(events, [{ type: 'token', token: 'hello' }]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('M3 Master chat contract includes scoped context, conversation model, memory and read-only fleet', async () => {
   const component = await readFile(componentUrl, 'utf8');
   const types = await readFile(typesUrl, 'utf8');
@@ -63,9 +82,67 @@ test('M3 Master chat contract includes scoped context, conversation model, memor
   assert.match(css, /prefers-reduced-motion/);
 });
 
+test('M3 Master chat rejects malformed SSE JSON and releases the reader', async () => {
+  const originalFetch = globalThis.fetch;
+  const { masterChatApi } = await import('../web/src/master/api.ts');
+  const request = { conversationId: 'conversation-test', requestId: 'request-test', content: 'Hello', contextRefs: [], mode: 'plan' };
+  const { signal } = new AbortController();
+  const responseFor = (payload) => new Response(`data: ${payload}\n\ndata: [DONE]\n\n`, {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream' },
+  });
+  const malformedResponse = responseFor('{"type":');
+  const validEvent = { type: 'token', token: 'Hello' };
+  const validResponse = responseFor(JSON.stringify(validEvent));
+  const malformedEvents = [];
+  const validEvents = [];
+
+  try {
+    globalThis.fetch = async () => malformedResponse;
+    await assert.rejects(
+      masterChatApi.turn(request, (event) => malformedEvents.push(event), signal),
+      { message: 'Master returned an invalid stream event' },
+    );
+    assert.equal(malformedResponse.body.locked, false);
+    assert.deepEqual(malformedEvents, []);
+
+    globalThis.fetch = async () => validResponse;
+    await masterChatApi.turn(request, (event) => validEvents.push(event), signal);
+    assert.deepEqual(validEvents, [validEvent]);
+    assert.equal(validResponse.body.locked, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('M3 chat browser stream requires the server completion marker', async () => {
   const api = await readFile(new URL('../web/src/master/api.ts', import.meta.url), 'utf8');
   assert.match(api, /let doneSeen = false/);
   assert.match(api, /payload === '\[DONE\]'/);
   assert.match(api, /if \(!doneSeen\) throw new Error\('Master turn stream ended without a completion marker'\)/);
+});
+
+test('M3 chat preserves split UTF-8 characters and reads the completion marker', async () => {
+  const { masterChatApi } = await import('../web/src/master/api.ts');
+  const bytes = new TextEncoder().encode(
+    'data: {"type":"token","token":"Æøå"}\r\n\r\ndata: [DONE]\r\n\r\n',
+  );
+  const previousFetch = globalThis.fetch;
+  const events = [];
+  try {
+    globalThis.fetch = async () => new Response(new ReadableStream({
+      start(controller) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    }), { headers: { 'Content-Type': 'text/event-stream' } });
+    await masterChatApi.turn(
+      { conversationId: 'synthetic', content: 'synthetic', requestId: 'utf8-fixture', contextRefs: [], mode: 'plan' },
+      (event) => events.push(event),
+      new AbortController().signal,
+    );
+    assert.deepEqual(events, [{ type: 'token', token: 'Æøå' }]);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
 });
