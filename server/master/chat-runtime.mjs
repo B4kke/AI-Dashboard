@@ -818,23 +818,30 @@ export function createChatRuntime({
     const operation = (async () => {
       requireConversation(conversationId);
       let proposal;
+      let acquiredExecution = false;
       try {
         await mutateMetadata(conversationId, (saved) => {
-          proposal = saved.proposals.find((item) => item.id === proposalId) || null;
-          if (!proposal) throw new Error('Master proposal not found');
-          if (proposal.conversationId !== conversationId) throw new Error('Master proposal belongs to another conversation');
-          if (proposal.status !== 'proposed') throw new Error(`Master proposal cannot execute from status ${proposal.status}`);
-          if (!PROPOSAL_TOOLS.has(proposal.tool) || MUTATING_TOOL_FORBIDDEN.has(proposal.tool)) throw new Error('Master proposal tool is not permitted');
-          const { json } = plainJson(proposal.args, 'Proposal arguments');
-          if (json.length > MAX_PROPOSAL_ARGS_CHARS || containsSecretLikeText(proposal.args)) throw new Error('Stored proposal arguments are invalid or exceed the supported limit');
-          proposal.status = 'executing';
-          proposal.updatedAt = new Date().toISOString();
-          proposal.executionAttemptId = randomUUID();
-          proposal = structuredClone(proposal);
+          const found = saved.proposals.find((item) => item.id === proposalId) || null;
+          if (!found) throw new Error('Master proposal not found');
+          if (found.conversationId !== conversationId) throw new Error('Master proposal belongs to another conversation');
+          if (found.status !== 'proposed') throw new Error(`Master proposal cannot execute from status ${found.status}`);
+          if (!PROPOSAL_TOOLS.has(found.tool) || MUTATING_TOOL_FORBIDDEN.has(found.tool)) throw new Error('Master proposal tool is not permitted');
+          const { json } = plainJson(found.args, 'Proposal arguments');
+          if (json.length > MAX_PROPOSAL_ARGS_CHARS || containsSecretLikeText(found.args)) throw new Error('Stored proposal arguments are invalid or exceed the supported limit');
+          found.status = 'executing';
+          found.updatedAt = new Date().toISOString();
+          found.executionAttemptId = randomUUID();
+          proposal = structuredClone(found);
           activeExecutions.add(proposal.id);
+          acquiredExecution = true;
         });
       } catch (error) {
-        if (proposal?.id) activeExecutions.delete(proposal.id);
+        // Only the invocation that acquired execution ownership may clear the
+        // marker. A concurrent duplicate confirm reaches this catch with the
+        // first request's proposal id in scope; deleting there would make
+        // metadata reads flip the still-running execution to outcome_unknown
+        // and lose its recorded result.
+        if (acquiredExecution && proposal?.id) activeExecutions.delete(proposal.id);
         throw error;
       }
       let client = null;
@@ -877,7 +884,7 @@ export function createChatRuntime({
         }).catch(() => {});
         throw new Error(errorText(error));
       } finally {
-        activeExecutions.delete(proposal.id);
+        if (acquiredExecution) activeExecutions.delete(proposal.id);
         await client?.close?.().catch(() => {});
       }
     })();

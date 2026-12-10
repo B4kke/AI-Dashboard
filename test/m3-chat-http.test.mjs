@@ -74,6 +74,38 @@ test('interactive Master chat HTTP routes require strict plan payloads and strea
   }
 });
 
+test('browser Master chat turn POST reaches the real route with no conversationId in the body', async () => {
+  const f = await fixture();
+  const originalFetch = globalThis.fetch;
+  const bodies = [];
+  globalThis.fetch = (url, init) => {
+    const target = typeof url === 'string' && url.startsWith('/api/') ? `${f.base}${url}` : url;
+    if (init?.body) bodies.push(JSON.parse(init.body));
+    return originalFetch(target, init);
+  };
+  try {
+    const { masterChatApi } = await import('../web/src/master/api.ts');
+    const events = [];
+    await masterChatApi.turn(
+      { conversationId: 'chat-1', content: 'Hi', requestId: 'browser-1', contextRefs: [], mode: 'plan' },
+      (event) => events.push(event),
+      new AbortController().signal,
+    );
+    assert.deepEqual(events.map((event) => event.type), ['start', 'token', 'done']);
+    assert.equal(bodies.length, 1);
+    assert.equal('conversationId' in bodies[0], false);
+    assert.deepEqual(Object.keys(bodies[0]).sort(), ['content', 'contextRefs', 'mode', 'requestId']);
+    const turnCall = f.calls.find((call) => call[0] === 'turn');
+    assert.equal(turnCall[1], 'chat-1');
+    assert.equal(turnCall[2], 'Hi');
+    assert.equal(turnCall[3].requestId, 'browser-1');
+  } finally {
+    globalThis.fetch = originalFetch;
+    f.server.close();
+    await rm(f.dir, { recursive: true, force: true });
+  }
+});
+
 test('proposal actions are ID-only, and unsupported or untrusted host access fails closed', async () => {
   const f = await fixture();
   try {

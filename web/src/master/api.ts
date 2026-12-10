@@ -61,10 +61,13 @@ export const masterChatApi = {
   execute: (conversationId: string, proposalId: string) => json<ChatProposalRecord>(`${chatPath(conversationId)}/proposals/${encodeURIComponent(proposalId)}/execute`, 'POST', {}),
   dismiss: (conversationId: string, proposalId: string) => json<ChatProposalRecord>(`${chatPath(conversationId)}/proposals/${encodeURIComponent(proposalId)}/dismiss`, 'POST', {}),
   async turn(input: MasterChatSendInput, onEvent: (event: MasterStreamEvent) => void, signal: AbortSignal) {
-    const response = await fetch(`${chatPath(input.conversationId)}/turns`, {
+    // conversationId is the routing ID in the URL; the turn route's payload
+    // allowlist rejects it in the body, so it must not be serialized here.
+    const { conversationId, ...turnBody } = input;
+    const response = await fetch(`${chatPath(conversationId)}/turns`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(input),
+      body: JSON.stringify(turnBody),
       signal,
     });
     if (!response.ok) {

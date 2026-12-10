@@ -32,7 +32,7 @@ function fakeStream(text, beforeText = null) {
   };
 }
 
-async function fixture({ contextResolver = null, beforeText = null, assistantText = 'Here is the answer.', initialize = true, useDefaultStream = false, providerBaseUrl = 'http://127.0.0.1:1234/v1' } = {}) {
+async function fixture({ contextResolver = null, beforeText = null, assistantText = 'Here is the answer.', initialize = true, useDefaultStream = false, providerBaseUrl = 'http://127.0.0.1:1234/v1', mutationGate = null, onMutationStart = null } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'ai-dashboard-m3-chat-'));
   const store = new StateStore(join(dir, 'state.json'));
   const persistence = metadataPersistence();
@@ -50,7 +50,7 @@ async function fixture({ contextResolver = null, beforeText = null, assistantTex
         task_get: tool('task detail', { type: 'object', properties: {}, additionalProperties: false }, async () => { throw new Error('failed with ghp_abcdefghijklmnopqrstuvwxyz0123456789'); }),
         task_create: tool('create task', {
           type: 'object', properties: { title: { type: 'string' } }, required: ['title'], additionalProperties: false,
-        }, async (args) => { calls.mutation += 1; calls.executeArgs = structuredClone(args); return { taskId: 'task-created', token: 'ghp_abcdefghijklmnopqrstuvwxyz0123456789', detail: 'password=do-not-persist-this-value', nested: { password: 'structured-mutation-secret-0123456789' } }; }),
+        }, async (args) => { calls.mutation += 1; calls.executeArgs = structuredClone(args); onMutationStart?.(); if (mutationGate) await mutationGate; return { taskId: 'task-created', token: 'ghp_abcdefghijklmnopqrstuvwxyz0123456789', detail: 'password=do-not-persist-this-value', nested: { password: 'structured-mutation-secret-0123456789' } }; }),
         task_resolve_input: tool('resolve input', { type: 'object', properties: {}, additionalProperties: false }, async () => { throw new Error('must never run'); }),
       }),
       close: async () => {},
@@ -109,6 +109,48 @@ test('interactive Master proposes actions for review and executes the exact save
     await assert.rejects(f.runtime.executeProposal(f.conversation.id, proposal.id), /cannot execute/);
     assert.equal(f.calls.mutation, 1);
   } finally {
+    await f.runtime.shutdown();
+    await rm(f.dir, { recursive: true, force: true });
+  }
+});
+
+test('duplicate simultaneous proposal confirmation cannot steal the running execution marker', async () => {
+  let releaseTool;
+  let signalStarted;
+  const gate = new Promise((resolve) => { releaseTool = resolve; });
+  const started = new Promise((resolve) => { signalStarted = resolve; });
+  const f = await fixture({
+    mutationGate: gate,
+    onMutationStart: () => signalStarted(),
+    beforeText: async () => {
+      await f.calls.modelTools.propose_task_create.execute({ title: 'Prepare release' }, { toolCallId: 'call-concurrent' });
+    },
+  });
+  try {
+    await f.runtime.turn(f.conversation.id, 'Please prepare a release.', { requestId: 'request-concurrent' });
+    const proposal = (await f.runtime.metadata(f.conversation.id)).proposals[0];
+    assert.equal(proposal.status, 'proposed');
+
+    const first = f.runtime.executeProposal(f.conversation.id, proposal.id);
+    first.catch(() => {}); // guard only: an aborted assertion must not crash the runner
+    await started; // first confirmation owns the execution and is inside the tool call
+    assert.equal((await f.runtime.metadata(f.conversation.id)).proposals[0].status, 'executing');
+
+    await assert.rejects(
+      f.runtime.executeProposal(f.conversation.id, proposal.id),
+      /cannot execute from status executing/,
+    );
+    // The rejected duplicate must not clear the first request's active marker:
+    // a metadata read still reports executing, not outcome_unknown.
+    assert.equal((await f.runtime.metadata(f.conversation.id)).proposals[0].status, 'executing');
+
+    releaseTool();
+    const executed = await first;
+    assert.equal(executed.status, 'completed');
+    assert.equal(f.calls.mutation, 1);
+    assert.equal((await f.runtime.metadata(f.conversation.id)).proposals[0].status, 'completed');
+  } finally {
+    releaseTool?.();
     await f.runtime.shutdown();
     await rm(f.dir, { recursive: true, force: true });
   }
